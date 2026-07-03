@@ -1,0 +1,196 @@
+name: ci-fix
+
+# Reusable workflow: when a PR's tests fail, run a Flue agent that attempts a
+# verified fix in the runner and posts the result as a PR comment.
+#
+# Comment-only by design: the job has contents: read, the agent never pushes,
+# and the only write permission is pull-requests (for the comment).
+#
+# Loop safety: this is invoked via `needs: <test-job>` + `if: failure()` from
+# the caller's own pull_request workflow. That pattern structurally cannot
+# retrigger itself. Do not wire this up via workflow_run or check_suite.
+
+on:
+  workflow_call:
+    inputs:
+      test-command:
+        description: Command that runs the target repo's test suite
+        type: string
+        default: npm test
+      install-command:
+        description: Command that installs the target repo's dependencies
+        type: string
+        default: npm ci
+      max-diff-lines:
+        description: Skip when the PR diff vs merge-base exceeds this many lines
+        type: number
+        default: 1500
+      require-label:
+        description: Only run when the PR carries this label (cost gate); empty means always run
+        type: string
+        default: ''
+      model:
+        description: Flue model specifier for the fix agent
+        type: string
+        default: anthropic/claude-sonnet-4-6
+      failing-output-artifact:
+        description: Artifact name holding the failing test output (a .txt file); used as a hint, the agent reproduces the failure itself
+        type: string
+        default: failing-output
+      runner-ref:
+        description: Git ref of ruanmartinelli/flue-ci to run the agent from
+        type: string
+        default: main
+    secrets:
+      ANTHROPIC_API_KEY:
+        required: false
+      OPENROUTER_API_KEY:
+        required: false
+
+jobs:
+  ci-fix:
+    if: >-
+      github.event_name == 'pull_request' &&
+      (inputs.require-label == '' || contains(github.event.pull_request.labels.*.name, inputs.require-label))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: write
+    concurrency:
+      group: ci-fix-${{ github.repository }}-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    steps:
+      - name: Check out PR head
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - run: corepack enable
+
+      - name: Install target repo dependencies
+        run: ${{ inputs.install-command }}
+
+      - name: Download failing test output (best effort)
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: ${{ inputs.failing-output-artifact }}
+          path: ${{ runner.temp }}/ci-fix
+
+      - name: Compute PR diff against merge-base
+        id: diff
+        env:
+          MAX_DIFF_LINES: ${{ inputs.max-diff-lines }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/ci-fix"
+          MERGE_BASE=$(git merge-base "origin/$BASE_REF" HEAD)
+          git diff "$MERGE_BASE" HEAD > "$RUNNER_TEMP/ci-fix/pr.diff"
+          LINES=$(wc -l < "$RUNNER_TEMP/ci-fix/pr.diff")
+          echo "diff is $LINES lines (limit: $MAX_DIFF_LINES)"
+          if [ "$LINES" -gt "$MAX_DIFF_LINES" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            jq -n --arg s "The PR diff is $LINES lines, above the $MAX_DIFF_LINES-line limit for an automated fix attempt." \
+              '{status: "skipped", summary: $s, rootCause: "", patch: null}' \
+              > "$RUNNER_TEMP/ci-fix/verdict.json"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check out ci-fix agent runner
+        if: steps.diff.outputs.skip != 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: ruanmartinelli/flue-ci
+          ref: ${{ inputs.runner-ref }}
+          path: .ci-fix-runner
+
+      - name: Install agent runner
+        if: steps.diff.outputs.skip != 'true'
+        run: |
+          echo '.ci-fix-runner/' >> .git/info/exclude
+          cd .ci-fix-runner && npm ci
+
+      - name: Run fix agent
+        if: steps.diff.outputs.skip != 'true'
+        continue-on-error: true
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          CI_FIX_MODEL: ${{ inputs.model }}
+          CI_FIX_REPO_DIR: ${{ github.workspace }}
+          TEST_COMMAND: ${{ inputs.test-command }}
+        run: |
+          FAILING=$(cat "$RUNNER_TEMP"/ci-fix/*.txt 2>/dev/null | tail -c 16000 || true)
+          DIFF=$(head -c 20000 "$RUNNER_TEMP/ci-fix/pr.diff")
+          jq -n --arg cmd "$TEST_COMMAND" --arg out "$FAILING" --arg diff "$DIFF" \
+            '{testCommand: $cmd, failingOutput: $out, diff: $diff}' \
+            > "$RUNNER_TEMP/ci-fix/input.json"
+          cd .ci-fix-runner
+          npx flue run fix-ci --target node \
+            --input "$(cat "$RUNNER_TEMP/ci-fix/input.json")" \
+            > "$RUNNER_TEMP/ci-fix/verdict.json"
+          echo "usage:"
+          jq '.usage' "$RUNNER_TEMP/ci-fix/verdict.json" || true
+
+      - name: Post PR comment
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const path = `${process.env.RUNNER_TEMP}/ci-fix/verdict.json`;
+            let verdict;
+            try {
+              verdict = JSON.parse(fs.readFileSync(path, 'utf8'));
+            } catch {
+              verdict = {
+                status: 'error',
+                summary: 'The fix agent crashed or produced no verdict. See the ci-fix job logs for details.',
+                rootCause: '',
+                patch: null,
+              };
+            }
+
+            const meta = {
+              fixed: { icon: '✅', title: 'Verified fix available' },
+              diagnosed: { icon: '🔍', title: 'Diagnosis (no verified fix)' },
+              not_reproducible: { icon: '⚠️', title: 'Failure not reproducible in a clean checkout' },
+              skipped: { icon: '⏭️', title: 'Skipped' },
+              error: { icon: '❌', title: 'Agent run failed' },
+            }[verdict.status] ?? { icon: '❓', title: verdict.status };
+
+            let body = `<!-- ci-fix-comment -->\n### ${meta.icon} ci-fix: ${meta.title}\n\n${verdict.summary ?? ''}\n`;
+            if (verdict.rootCause) {
+              body += `\n**Root cause:** ${verdict.rootCause}\n`;
+            }
+            if (verdict.status === 'fixed' && verdict.patch) {
+              let patch = verdict.patch;
+              const PATCH_LIMIT = 50000;
+              if (patch.length > PATCH_LIMIT) {
+                patch = patch.slice(0, PATCH_LIMIT) + '\n… (truncated — full patch in the ci-fix job logs)';
+              }
+              const note = verdict.verifiedFullSuite
+                ? '\n_Verified: the full test suite passes with this patch applied to a clean checkout of this PR._\n'
+                : '';
+              body += `${note}\n<details>\n<summary>Proposed patch (save and apply with \`git apply\`)</summary>\n\n\`\`\`\`diff\n${patch}\n\`\`\`\`\n\n</details>\n`;
+            }
+            if (verdict.usage) {
+              body += `\n<details>\n<summary>Model usage</summary>\n\n\`\`\`json\n${JSON.stringify(verdict.usage, null, 2)}\n\`\`\`\n\n</details>\n`;
+            }
+            body += `\n<sub>Posted by [ci-fix](https://github.com/ruanmartinelli/flue-ci). Comment-only: nothing was pushed to this branch.</sub>`;
+
+            const { owner, repo } = context.repo;
+            const issue_number = context.payload.pull_request.number;
+            const { data: comments } = await github.rest.issues.listComments({ owner, repo, issue_number, per_page: 100 });
+            const existing = comments.find(c => c.body.includes('<!-- ci-fix-comment -->'));
+            if (existing) {
+              await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
+            } else {
+              await github.rest.issues.createComment({ owner, repo, issue_number, body });
+            }
